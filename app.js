@@ -88,6 +88,7 @@
   };
 
   var els = {};
+  var pendingImport = null;
 
   /* ------------------------------------------------------------------ *
    * 工具函数
@@ -1116,6 +1117,212 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * 备份与恢复
+   * ------------------------------------------------------------------ */
+  function backupFileName() {
+    var d = new Date();
+    return "family-blood-pressure-backup-" +
+      d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) + "-" +
+      pad2(d.getHours()) + pad2(d.getMinutes()) + ".json";
+  }
+
+  function handleExport() {
+    if (state.records === null) {
+      toast("还在读取记录，稍等一下再导出");
+      return;
+    }
+    var payload = {
+      app: "family-blood-pressure",
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      recordCount: state.records.length,
+      records: sortedAsc(state.records)
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.href = url;
+    link.download = backupFileName();
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1500);
+    toast("已导出 " + state.records.length + " 条记录");
+  }
+
+  function signatureOf(record) {
+    return [
+      record.measuredAt,
+      Number(record.systolic),
+      Number(record.diastolic),
+      record.heartRate == null ? "" : Number(record.heartRate),
+      record.note == null ? "" : String(record.note),
+      record.tookMedication ? 1 : 0
+    ].join("|");
+  }
+
+  function parseBackupText(text) {
+    var data = JSON.parse(text);
+    var list = Array.isArray(data) ? data : data && Array.isArray(data.records) ? data.records : null;
+    if (!list) throw new Error("BAD_FILE");
+    return list;
+  }
+
+  function normalizeImportRecord(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    var measuredAt = typeof raw.measuredAt === "string" ? raw.measuredAt : "";
+    if (!toDate(measuredAt)) return null;
+
+    var systolic = Number(raw.systolic);
+    var diastolic = Number(raw.diastolic);
+    if (!Number.isInteger(systolic) || systolic < 60 || systolic > 260) return null;
+    if (!Number.isInteger(diastolic) || diastolic < 30 || diastolic > 160) return null;
+    if (systolic <= diastolic) return null;
+
+    var heartRate = null;
+    if (raw.heartRate !== null && raw.heartRate !== undefined && raw.heartRate !== "") {
+      heartRate = Number(raw.heartRate);
+      if (!Number.isInteger(heartRate) || heartRate < 30 || heartRate > 200) return null;
+    }
+
+    return {
+      id: typeof raw.id === "string" && raw.id ? raw.id : "",
+      measuredAt: measuredAt,
+      systolic: systolic,
+      diastolic: diastolic,
+      heartRate: heartRate,
+      tookMedication: !!raw.tookMedication,
+      note: raw.note == null ? "" : String(raw.note).trim().slice(0, 40)
+    };
+  }
+
+  function openImportPreview(rawList) {
+    var existing = state.records || [];
+    var usedIds = {};
+    var seen = {};
+    existing.forEach(function (record) {
+      usedIds[record.id] = true;
+      seen[signatureOf(record)] = true;
+    });
+
+    var newRecords = [];
+    var duplicateCount = 0;
+    var invalidCount = 0;
+
+    rawList.forEach(function (raw) {
+      var record = normalizeImportRecord(raw);
+      if (!record) {
+        invalidCount += 1;
+        return;
+      }
+      var key = signatureOf(record);
+      if (seen[key]) {
+        duplicateCount += 1;
+        return;
+      }
+      seen[key] = true;
+      if (!record.id || usedIds[record.id]) {
+        record.id = "r" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) + newRecords.length;
+      }
+      usedIds[record.id] = true;
+      newRecords.push(record);
+    });
+
+    pendingImport = { records: newRecords };
+
+    var summary = "文件里共 " + rawList.length + " 条记录：新增 " + newRecords.length + " 条";
+    if (duplicateCount) summary += "，已存在 " + duplicateCount + " 条";
+    if (invalidCount) summary += "，无法识别 " + invalidCount + " 条";
+    summary += "。确认后只合并新增的记录，不会覆盖现有记录。";
+    els.importSummary.textContent = summary;
+
+    if (newRecords.length) {
+      var rows = newRecords.slice(0, 5).map(function (record) {
+        return (
+          '<div class="import-row">' +
+          '<span class="import-when">' + esc(shortDate(record.measuredAt)) + " " + esc(timeLabel(record.measuredAt)) + "</span>" +
+          '<span class="import-bp">' + esc(record.systolic) + " / " + esc(record.diastolic) + "</span>" +
+          '<span class="import-meta">' + esc(metaFor(record)) + "</span>" +
+          "</div>"
+        );
+      });
+      if (newRecords.length > 5) {
+        rows.push('<p class="import-more">还有 ' + (newRecords.length - 5) + " 条…</p>");
+      }
+      els.importPreview.innerHTML = rows.join("");
+    } else {
+      els.importPreview.innerHTML = '<p class="import-empty">没有需要新增的记录。</p>';
+    }
+
+    els.confirmImportBtn.disabled = newRecords.length === 0;
+    els.confirmImportBtn.textContent = newRecords.length ? "合并 " + newRecords.length + " 条" : "没有可导入的记录";
+
+    if (!els.importDialog.open && typeof els.importDialog.showModal === "function") {
+      els.importDialog.showModal();
+    }
+  }
+
+  function handleImportClick() {
+    if (state.records === null) {
+      toast("还在读取记录，稍等一下再导入");
+      return;
+    }
+    els.importFile.value = "";
+    els.importFile.click();
+  }
+
+  function handleImportFile(event) {
+    var file = event.target.files && event.target.files[0];
+    if (!file) return;
+    if (state.records === null) {
+      toast("还在读取记录，稍等一下再导入");
+      els.importFile.value = "";
+      return;
+    }
+
+    var reader = new FileReader();
+    reader.onload = function () {
+      var list;
+      try {
+        list = parseBackupText(String(reader.result || ""));
+      } catch (error) {
+        toast("这个文件不是本页面的备份，换一个再试");
+        els.importFile.value = "";
+        return;
+      }
+      els.importFile.value = "";
+      openImportPreview(list);
+    };
+    reader.onerror = function () {
+      toast("没读取到这个文件，再试一次");
+      els.importFile.value = "";
+    };
+    reader.readAsText(file);
+  }
+
+  function closeImport() {
+    if (typeof els.importDialog.close === "function") els.importDialog.close();
+  }
+
+  async function handleImportConfirm(event) {
+    event.preventDefault();
+    if (!pendingImport || !pendingImport.records.length || state.saving) return;
+    var adding = pendingImport.records;
+    els.confirmImportBtn.disabled = true;
+    els.confirmImportBtn.textContent = "导入中…";
+    try {
+      await save(adding.concat(state.records || []), "已导入 " + adding.length + " 条记录");
+      pendingImport = null;
+      closeImport();
+    } catch (error) {
+      els.confirmImportBtn.disabled = false;
+      els.confirmImportBtn.textContent = "合并 " + adding.length + " 条";
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
    * 初始化
    * ------------------------------------------------------------------ */
   function bindEvents() {
@@ -1127,6 +1334,15 @@
     els.cancelChangeBtn.addEventListener("click", closeSettings);
     els.settingsDialog.addEventListener("click", function (event) {
       if (event.target === els.settingsDialog) closeSettings();
+    });
+
+    els.exportBtn.addEventListener("click", handleExport);
+    els.importBtn.addEventListener("click", handleImportClick);
+    els.importFile.addEventListener("change", handleImportFile);
+    els.importForm.addEventListener("submit", handleImportConfirm);
+    els.cancelImportBtn.addEventListener("click", closeImport);
+    els.importDialog.addEventListener("click", function (event) {
+      if (event.target === els.importDialog) closeImport();
     });
 
     els.medicationGroup.addEventListener("click", function (event) {
@@ -1197,6 +1413,15 @@
       medicationGroup: $("medicationGroup"),
       formError: $("formError"),
       submitBtn: $("submitBtn"),
+      exportBtn: $("exportBtn"),
+      importBtn: $("importBtn"),
+      importFile: $("importFile"),
+      importDialog: $("importDialog"),
+      importForm: $("importForm"),
+      importSummary: $("importSummary"),
+      importPreview: $("importPreview"),
+      confirmImportBtn: $("confirmImportBtn"),
+      cancelImportBtn: $("cancelImportBtn"),
       toast: $("toast")
     };
 
