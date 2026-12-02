@@ -3,11 +3,14 @@
   "use strict";
 
   /* ------------------------------------------------------------------ *
-   * 云端存储（MantleDB，托管 JSON 数据库）
+   * 口令与云端存储
+   * 说明：页面只公开一个“引导配置”地址，配置本身是密文；
+   * 数据空间的地址与写入密钥都解密后才拿到，不在页面源码里。
    * ------------------------------------------------------------------ */
-  var API_URL = "https://mantledb.sh/v2/bp-home-4f7c21d9e8/records";
-  var API_KEY = "55ca01fbf82fd5020529a3980493a9a1ba9903d3882879c60f85534f50ecdf38";
-  var CACHE_KEY = "family-bp.records.v1";
+  var BOOT_ID = "bp-boot-c0f8c2ba";
+  var BOOT_URL = "https://mantledb.sh/v2/" + BOOT_ID + "/config";
+  var SESSION_KEY = "family-bp.session.v2";
+  var KDF_ITERATIONS = 210000;
   var REFRESH_MS = 60000;
 
   var SEED = [
@@ -74,7 +77,14 @@
     saving: false,
     loading: false,
     rev: 0,
-    tookMedication: true
+    tookMedication: true,
+    unlocked: false,
+    boot: null,
+    bits: null,
+    dataUrl: "",
+    dataKey: "",
+    bootKey: "",
+    refreshTimer: null
   };
 
   var els = {};
@@ -223,7 +233,7 @@
       var controller = new AbortController();
       var timer = setTimeout(function () {
         controller.abort();
-      }, 20000);
+      }, 30000);
       try {
         var response = await fetch(url, Object.assign({}, options, { signal: controller.signal }));
         clearTimeout(timer);
@@ -237,12 +247,163 @@
     throw lastError;
   }
 
+  /* ------------------------------------------------------------------ *
+   * 口令加密与引导配置
+   * ------------------------------------------------------------------ */
+  function toB64(bytes) {
+    var arr = new Uint8Array(bytes);
+    var text = "";
+    for (var i = 0; i < arr.length; i++) text += String.fromCharCode(arr[i]);
+    return btoa(text);
+  }
+
+  function fromB64(value) {
+    var binary = atob(value);
+    var arr = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) arr[i] = binary.charCodeAt(i);
+    return arr;
+  }
+
+  function timingSafeEqual(a, b) {
+    if (a.length !== b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return diff === 0;
+  }
+
+  async function deriveBits(passcode, saltB64, iterations) {
+    var baseKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(passcode),
+      "PBKDF2",
+      false,
+      ["deriveBits"]
+    );
+    var bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: fromB64(saltB64),
+        iterations: iterations,
+        hash: "SHA-256"
+      },
+      baseKey,
+      256
+    );
+    return new Uint8Array(bits);
+  }
+
+  async function sha256B64(bytes) {
+    var digest = await crypto.subtle.digest("SHA-256", bytes);
+    return toB64(digest);
+  }
+
+  async function encryptConfig(payload, passcode) {
+    var salt = crypto.getRandomValues(new Uint8Array(16));
+    var saltB64 = toB64(salt);
+    var bits = await deriveBits(passcode, saltB64, KDF_ITERATIONS);
+    var verifier = await sha256B64(bits);
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var key = await crypto.subtle.importKey("raw", bits, { name: "AES-GCM" }, false, ["encrypt"]);
+    var ciphertext = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: iv },
+      key,
+      new TextEncoder().encode(JSON.stringify(payload))
+    );
+    return {
+      v: 2,
+      kdf: { salt: saltB64, iterations: KDF_ITERATIONS },
+      verifier: verifier,
+      iv: toB64(iv),
+      ciphertext: toB64(ciphertext),
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  async function decryptConfig(config, passcodeOrBits) {
+    if (!config || !config.kdf || !config.iv || !config.ciphertext) {
+      throw new Error("BAD_CONFIG");
+    }
+    var bits =
+      passcodeOrBits instanceof Uint8Array
+        ? passcodeOrBits
+        : await deriveBits(String(passcodeOrBits), config.kdf.salt, config.kdf.iterations);
+    var verifier = await sha256B64(bits);
+    if (!timingSafeEqual(verifier, config.verifier)) throw new Error("BAD_PASSCODE");
+
+    var key = await crypto.subtle.importKey("raw", bits, { name: "AES-GCM" }, false, ["decrypt"]);
+    var plaintext;
+    try {
+      plaintext = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: fromB64(config.iv) },
+        key,
+        fromB64(config.ciphertext)
+      );
+    } catch (error) {
+      throw new Error("BAD_PASSCODE");
+    }
+    return {
+      payload: JSON.parse(new TextDecoder().decode(plaintext)),
+      bits: bits
+    };
+  }
+
+  function applyBootPayload(boot, result) {
+    var payload = result.payload || {};
+    if (!payload.dataUrl || !payload.dataKey || !payload.bootKey) {
+      throw new Error("BAD_CONFIG");
+    }
+    state.boot = boot;
+    state.bits = result.bits;
+    state.dataUrl = payload.dataUrl;
+    state.dataKey = payload.dataKey;
+    state.bootKey = payload.bootKey;
+  }
+
+  function readSession() {
+    try {
+      var session = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
+      if (session && session.v === 2 && session.bootId === BOOT_ID && session.key) return session;
+    } catch (error) {
+      /* 忽略损坏的会话 */
+    }
+    return null;
+  }
+
+  function writeSession(bits) {
+    try {
+      localStorage.setItem(
+        SESSION_KEY,
+        JSON.stringify({ v: 2, bootId: BOOT_ID, key: toB64(bits) })
+      );
+    } catch (error) {
+      /* 存储失败时只是下次需要重新输入 */
+    }
+  }
+
+  function clearSession() {
+    try {
+      localStorage.removeItem(SESSION_KEY);
+    } catch (error) {
+      /* 忽略 */
+    }
+  }
+
+  async function fetchBootConfig() {
+    var response = await request(
+      BOOT_URL,
+      { method: "GET", headers: { Accept: "application/json" }, cache: "no-store" },
+      1
+    );
+    if (!response.ok) throw new Error("BOOT_HTTP_" + response.status);
+    return response.json();
+  }
+
   async function apiGet() {
     var response = await request(
-      API_URL,
+      state.dataUrl,
       {
         method: "GET",
-        headers: { Accept: "application/json", "X-Mantle-Key": API_KEY },
+        headers: { Accept: "application/json", "X-Mantle-Key": state.dataKey },
         cache: "no-store"
       },
       1
@@ -254,13 +415,13 @@
 
   async function apiPut(payload) {
     var response = await request(
-      API_URL,
+      state.dataUrl,
       {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
-          "X-Mantle-Key": API_KEY
+          "X-Mantle-Key": state.dataKey
         },
         body: JSON.stringify(payload)
       },
@@ -270,24 +431,22 @@
     return response.json();
   }
 
-  function readCache() {
-    try {
-      var raw = localStorage.getItem(CACHE_KEY);
-      if (!raw) return null;
-      var data = JSON.parse(raw);
-      if (data && Array.isArray(data.records)) return data;
-    } catch (error) {
-      /* 忽略损坏的缓存 */
-    }
-    return null;
-  }
-
-  function writeCache(payload) {
-    try {
-      localStorage.setItem(CACHE_KEY, JSON.stringify(payload));
-    } catch (error) {
-      /* 存储空间不足时忽略 */
-    }
+  async function putBootConfig(config) {
+    var response = await request(
+      BOOT_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "X-Mantle-Key": state.bootKey
+        },
+        body: JSON.stringify(config)
+      },
+      1
+    );
+    if (!response.ok) throw new Error("口令配置保存失败（" + response.status + "）");
+    return response.json();
   }
 
   /* ------------------------------------------------------------------ *
@@ -566,7 +725,7 @@
    * ------------------------------------------------------------------ */
   async function load(options) {
     var silent = !!(options && options.silent);
-    if (state.loading || state.saving) return;
+    if (!state.unlocked || state.loading || state.saving) return;
     state.loading = true;
     if (!silent) setSync("syncing");
 
@@ -584,30 +743,21 @@
         await apiPut(payload);
         state.records = SEED;
         state.updatedAt = payload.updatedAt;
-        writeCache(payload);
       } else {
         state.records = Array.isArray(data.records) ? data.records : [];
         state.updatedAt = data.updatedAt || "";
-        writeCache(data);
       }
 
       setSync("ok");
       render();
     } catch (error) {
       if (state.records === null) {
-        var cached = readCache();
-        if (cached) {
-          state.records = cached.records;
-          state.updatedAt = cached.updatedAt || "";
-          render();
-        } else {
-          state.records = [];
-          render();
-        }
+        state.records = [];
+        render();
       }
       if (!silent) {
         setSync("error");
-        toast("暂时没连上云端，先看看上次的记录");
+        toast("暂时没连上云端，请检查网络后重试");
       }
     } finally {
       state.loading = false;
@@ -615,7 +765,7 @@
   }
 
   async function save(nextRecords, successMessage) {
-    if (state.saving) return;
+    if (!state.unlocked || state.saving) return;
     state.saving = true;
     setSync("syncing");
     var payload = {
@@ -628,7 +778,6 @@
       state.rev += 1;
       state.records = nextRecords;
       state.updatedAt = payload.updatedAt;
-      writeCache(payload);
       setSync("ok");
       render();
       toast(successMessage);
@@ -765,10 +914,220 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * 解锁与口令管理
+   * ------------------------------------------------------------------ */
+  function setLockBusy(busy, label) {
+    els.passcodeInput.disabled = busy;
+    els.unlockBtn.disabled = busy;
+    els.unlockBtn.textContent = busy ? label || "验证中…" : "进入";
+  }
+
+  function showLockError(message) {
+    els.lockError.textContent = message;
+    els.lockError.hidden = false;
+  }
+
+  function clearLockError() {
+    els.lockError.hidden = true;
+    els.lockError.textContent = "";
+  }
+
+  function shakeLockCard() {
+    els.unlockForm.classList.remove("is-shaking");
+    void els.unlockForm.offsetWidth;
+    els.unlockForm.classList.add("is-shaking");
+  }
+
+  function showLock(message) {
+    state.unlocked = false;
+    els.lockScreen.hidden = false;
+    els.app.hidden = true;
+    document.body.classList.add("is-locked");
+    clearLockError();
+    if (message) showLockError(message);
+    setLockBusy(false);
+    setTimeout(function () {
+      els.passcodeInput.focus();
+    }, 60);
+  }
+
+  function revealApp() {
+    state.unlocked = true;
+    els.lockScreen.hidden = true;
+    els.app.hidden = false;
+    document.body.classList.remove("is-locked");
+    els.passcodeInput.value = "";
+    clearLockError();
+    setLockBusy(false);
+  }
+
+  function startRefreshTimer() {
+    if (state.refreshTimer) return;
+    state.refreshTimer = setInterval(function () {
+      if (document.visibilityState === "visible" && !state.saving) {
+        load({ silent: true });
+      }
+    }, REFRESH_MS);
+  }
+
+  async function afterUnlock() {
+    revealApp();
+    setSync("syncing");
+    await load();
+    startRefreshTimer();
+  }
+
+  async function handleUnlock(event) {
+    event.preventDefault();
+    clearLockError();
+
+    var passcode = els.passcodeInput.value;
+    if (!passcode) {
+      showLockError("先输入家庭口令。");
+      els.passcodeInput.focus();
+      return;
+    }
+
+    setLockBusy(true, "验证中…");
+    try {
+      var boot = await fetchBootConfig();
+      var result = await decryptConfig(boot, passcode);
+      applyBootPayload(boot, result);
+      writeSession(result.bits);
+      await afterUnlock();
+    } catch (error) {
+      shakeLockCard();
+      if (error.message === "BAD_PASSCODE") {
+        showLockError("口令不对，再试一次。");
+        els.passcodeInput.select();
+      } else {
+        showLockError("暂时没连上云端，稍后再试。");
+      }
+      setLockBusy(false);
+    }
+  }
+
+  async function initAuth() {
+    var session = readSession();
+    if (!session) {
+      showLock();
+      return;
+    }
+
+    els.lockScreen.hidden = false;
+    els.app.hidden = true;
+    document.body.classList.add("is-locked");
+    setLockBusy(true, "正在检查…");
+
+    try {
+      var boot = await fetchBootConfig();
+      var result = await decryptConfig(boot, fromB64(session.key));
+      applyBootPayload(boot, result);
+      await afterUnlock();
+    } catch (error) {
+      if (error.message === "BAD_PASSCODE" || error.message === "BAD_CONFIG") {
+        clearSession();
+        showLock("这台设备记住的口令已失效，请重新输入。");
+      } else {
+        showLock("暂时没连上云端，请检查网络后重试。");
+      }
+    }
+  }
+
+  function openSettings() {
+    clearChangeError();
+    els.currentPass.value = "";
+    els.newPass.value = "";
+    els.newPass2.value = "";
+    if (typeof els.settingsDialog.showModal === "function") {
+      els.settingsDialog.showModal();
+      setTimeout(function () {
+        els.currentPass.focus();
+      }, 60);
+    }
+  }
+
+  function closeSettings() {
+    if (typeof els.settingsDialog.close === "function") els.settingsDialog.close();
+  }
+
+  function showChangeError(message) {
+    els.changeError.textContent = message;
+    els.changeError.hidden = false;
+  }
+
+  function clearChangeError() {
+    els.changeError.hidden = true;
+    els.changeError.textContent = "";
+  }
+
+  async function handleChangePass(event) {
+    event.preventDefault();
+    clearChangeError();
+
+    var current = els.currentPass.value;
+    var next = els.newPass.value;
+    var next2 = els.newPass2.value;
+
+    if (!current) {
+      showChangeError("先输入当前口令。");
+      return;
+    }
+    if (next.length < 4) {
+      showChangeError("新口令至少 4 位。");
+      return;
+    }
+    if (next !== next2) {
+      showChangeError("两次输入的新口令不一致。");
+      return;
+    }
+    if (next === current) {
+      showChangeError("新口令和当前口令一样，换一个吧。");
+      return;
+    }
+
+    els.savePassBtn.disabled = true;
+    els.savePassBtn.textContent = "保存中…";
+    try {
+      var checked = await decryptConfig(state.boot, current);
+      var nextConfig = await encryptConfig(checked.payload, next);
+      await putBootConfig(nextConfig);
+      var nextResult = await decryptConfig(nextConfig, next);
+      state.boot = nextConfig;
+      state.bits = nextResult.bits;
+      writeSession(nextResult.bits);
+      closeSettings();
+      toast("口令已更新，其他设备下次要用新口令");
+    } catch (error) {
+      if (error.message === "BAD_PASSCODE") {
+        showChangeError("当前口令不对。");
+      } else {
+        showChangeError("没改成功，请检查网络后再试。");
+      }
+    } finally {
+      els.savePassBtn.disabled = false;
+      els.savePassBtn.textContent = "保存新口令";
+    }
+  }
+
+  function handleLockNow() {
+    clearSession();
+    window.location.reload();
+  }
+
+  /* ------------------------------------------------------------------ *
    * 初始化
    * ------------------------------------------------------------------ */
   function bindEvents() {
     els.recordForm.addEventListener("submit", handleSubmit);
+    els.unlockForm.addEventListener("submit", handleUnlock);
+    els.changePassForm.addEventListener("submit", handleChangePass);
+    els.lockNowBtn.addEventListener("click", handleLockNow);
+    els.changePassBtn.addEventListener("click", openSettings);
+    els.cancelChangeBtn.addEventListener("click", closeSettings);
+    els.settingsDialog.addEventListener("click", function (event) {
+      if (event.target === els.settingsDialog) closeSettings();
+    });
 
     els.medicationGroup.addEventListener("click", function (event) {
       var button = event.target.closest("button[data-value]");
@@ -790,20 +1149,35 @@
     });
 
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible" && !state.saving) load({ silent: true });
+      if (document.visibilityState === "visible" && state.unlocked && !state.saving) {
+        load({ silent: true });
+      }
     });
 
     window.addEventListener("online", function () {
-      load({ silent: true });
+      if (state.unlocked) load({ silent: true });
     });
-
-    setInterval(function () {
-      if (document.visibilityState === "visible" && !state.saving) load({ silent: true });
-    }, REFRESH_MS);
   }
 
   function init() {
     els = {
+      app: $("app"),
+      lockScreen: $("lockScreen"),
+      unlockForm: $("unlockForm"),
+      passcodeInput: $("passcodeInput"),
+      unlockBtn: $("unlockBtn"),
+      lockError: $("lockError"),
+      lockSub: $("lockSub"),
+      settingsDialog: $("settingsDialog"),
+      changePassForm: $("changePassForm"),
+      currentPass: $("currentPass"),
+      newPass: $("newPass"),
+      newPass2: $("newPass2"),
+      changeError: $("changeError"),
+      savePassBtn: $("savePassBtn"),
+      cancelChangeBtn: $("cancelChangeBtn"),
+      changePassBtn: $("changePassBtn"),
+      lockNowBtn: $("lockNowBtn"),
       sync: $("syncState"),
       syncText: $("syncText"),
       todayLine: $("todayLine"),
@@ -832,14 +1206,10 @@
     syncMedicationButtons();
     bindEvents();
 
-    var cached = readCache();
-    if (cached) {
-      state.records = cached.records;
-      state.updatedAt = cached.updatedAt || "";
-      render();
-    }
-
-    load();
+    els.app.hidden = true;
+    els.lockScreen.hidden = false;
+    document.body.classList.add("is-locked");
+    initAuth();
   }
 
   if (document.readyState === "loading") {
