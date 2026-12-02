@@ -9,7 +9,36 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="page">
+  <div class="lock-screen" id="lockScreen">
+    <div class="lock-inner">
+      <div class="lock-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M3 17h6.2l2.3-6 4.4 13 3.2-8.2H29" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <h1>家人的血压</h1>
+        <p>一起记录，一起安心</p>
+      </div>
+
+      <form class="lock-card" id="unlockForm" novalidate>
+        <p class="lock-title">输入家庭口令</p>
+        <p class="lock-sub" id="lockSub">这个链接只发给家里人，输入口令后就能看到记录。</p>
+        <label class="lock-field">
+          <span class="sr-only">家庭口令</span>
+          <input type="password" id="passcodeInput" autocomplete="current-password" placeholder="家庭口令" required />
+        </label>
+        <p class="lock-error" id="lockError" role="alert" hidden></p>
+        <button class="submit lock-submit" id="unlockBtn" type="submit">进入</button>
+        <p class="lock-hint">验证一次后，这台设备下次会记住</p>
+      </form>
+
+      <p class="lock-foot">记录加密存放在云端，只对知道口令的人可见</p>
+      <noscript><p class="lock-foot">需要开启 JavaScript 才能查看记录。</p></noscript>
+    </div>
+  </div>
+
+  <div class="page" id="app" hidden>
     <header class="masthead">
       <div class="masthead-row">
         <div class="brand">
@@ -132,9 +161,38 @@
     </main>
 
     <footer class="footer">
-      <p>记录保存在家人的云端空间，链接只发给家里人。</p>
+      <p>记录加密保存在家人的云端空间，链接只发给家里人。</p>
+      <div class="footer-actions">
+        <button type="button" class="text-btn" id="lockNowBtn">锁定本设备</button>
+        <span class="footer-dot" aria-hidden="true">·</span>
+        <button type="button" class="text-btn" id="changePassBtn">修改口令</button>
+      </div>
     </footer>
   </div>
+
+  <dialog class="settings-dialog" id="settingsDialog">
+    <form id="changePassForm" novalidate>
+      <h2>修改家庭口令</h2>
+      <p class="dialog-sub">改完后，其他设备下次打开要用新口令。口令丢失后记录无法解密，请记牢。</p>
+      <label class="field">
+        <span class="field-label">当前口令</span>
+        <input type="password" id="currentPass" autocomplete="current-password" required />
+      </label>
+      <label class="field">
+        <span class="field-label">新口令 <em>至少 4 位</em></span>
+        <input type="password" id="newPass" autocomplete="new-password" minlength="4" required />
+      </label>
+      <label class="field">
+        <span class="field-label">再输一次新口令</span>
+        <input type="password" id="newPass2" autocomplete="new-password" required />
+      </label>
+      <p class="form-error" id="changeError" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn-ghost" id="cancelChangeBtn">取消</button>
+        <button type="submit" class="btn-solid" id="savePassBtn">保存新口令</button>
+      </div>
+    </form>
+  </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js"></script>
