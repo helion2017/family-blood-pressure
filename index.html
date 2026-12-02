@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#f6f0e3" />
+  <meta name="description" content="给家人用的血压记录页：记下高压、低压和心率，看看这段时间的变化。" />
+  <title>家人的血压</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="masthead">
+      <div class="masthead-row">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" fill="none">
+              <path d="M3 17h6.2l2.3-6 4.4 13 3.2-8.2H29" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <div class="brand-text">
+            <h1>家人的血压</h1>
+            <p>一起记录，一起安心</p>
+          </div>
+        </div>
+        <button class="sync" id="syncState" type="button" data-state="syncing" title="同步状态">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="syncText">同步中</span>
+        </button>
+      </div>
+      <div class="today-row">
+        <span id="todayLine">今天</span>
+        <span class="today-rule" aria-hidden="true"></span>
+        <span id="recordTotal">共 0 次记录</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="section" aria-labelledby="recentTitle">
+        <div class="section-head">
+          <h2 id="recentTitle">最近三次</h2>
+          <span class="section-note">按时间倒序</span>
+        </div>
+        <div id="recentList" class="record-list" aria-live="polite">
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+          <div class="skeleton-card" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <section class="section card chart-card" aria-labelledby="trendTitle">
+        <div class="section-head">
+          <h2 id="trendTitle">这段时间的变化</h2>
+          <div class="legend" aria-hidden="true">
+            <span class="legend-item"><i class="dot dot-sys"></i>高压</span>
+            <span class="legend-item"><i class="dot dot-dia"></i>低压</span>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <svg id="trendChart" class="trend-chart" role="img" aria-label="高压和低压的变化折线图"></svg>
+          <div class="chart-empty" id="chartEmpty" hidden>
+            <p>还没有足够的记录</p>
+            <span>记下第一次，就能看到变化了</span>
+          </div>
+        </div>
+        <p class="chart-caption">
+          <span class="dash-sample" aria-hidden="true"></span>
+          虚线是 140 / 90 的参考线，整体趋势比单次数字更重要
+        </p>
+      </section>
+
+      <section class="section quote-card" aria-label="每日一句">
+        <span class="quote-label">今天想说</span>
+        <p class="quote" id="dailyQuote"></p>
+      </section>
+
+      <section class="section card form-card" aria-labelledby="formTitle">
+        <div class="section-head">
+          <h2 id="formTitle">＋ 记一次</h2>
+          <span class="section-note">量完就记，别攒着</span>
+        </div>
+
+        <form id="recordForm" novalidate autocomplete="off">
+          <label class="field">
+            <span class="field-label">日期时间</span>
+            <input type="datetime-local" id="measuredAt" name="measuredAt" required />
+          </label>
+
+          <div class="bp-inputs">
+            <label class="field">
+              <span class="field-label">高压 <em>mmHg</em></span>
+              <input type="number" id="systolic" name="systolic" inputmode="numeric" min="60" max="260" placeholder="140" required />
+            </label>
+            <span class="bp-slash" aria-hidden="true">/</span>
+            <label class="field">
+              <span class="field-label">低压 <em>mmHg</em></span>
+              <input type="number" id="diastolic" name="diastolic" inputmode="numeric" min="30" max="160" placeholder="90" required />
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">心率 <em>次/分 · 选填</em></span>
+            <input type="number" id="heartRate" name="heartRate" inputmode="numeric" min="30" max="200" placeholder="比如 76" />
+          </label>
+
+          <div class="field">
+            <span class="field-label">今天吃药了吗</span>
+            <div class="segmented" id="medicationGroup" role="group" aria-label="是否已服药">
+              <button type="button" data-value="yes" class="is-active" aria-pressed="true">已服药</button>
+              <button type="button" data-value="no" aria-pressed="false">还没</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">备注 <em>选填</em></span>
+            <input type="text" id="note" name="note" maxlength="40" placeholder="比如：服药后 2 小时" />
+          </label>
+
+          <p class="form-error" id="formError" role="alert" hidden></p>
+          <button class="submit" id="submitBtn" type="submit">＋ 记这一次</button>
+          <p class="form-hint">记下后，家人的其他设备打开同一个链接也能看到</p>
+        </form>
+      </section>
+
+      <section class="section" aria-labelledby="allTitle">
+        <div class="section-head">
+          <h2 id="allTitle">全部记录</h2>
+          <span class="section-note" id="allCount"></span>
+        </div>
+        <div class="card list-card" id="allList"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>记录保存在家人的云端空间，链接只发给家里人。</p>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
